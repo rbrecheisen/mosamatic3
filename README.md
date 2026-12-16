@@ -29,6 +29,17 @@ Paths passed to the batch commands must be visible inside the container. In
 | `/scan_input` | Read-only input for `batch_slice_select` |
 | `/scan_output` | Output for `batch_slice_select` |
 
+The batch commands also have run scripts in `mosamatic3/server/`, which avoid these fixed
+mounts: `run-batchl3.ps1` / `.sh` and `run-sliceselect.ps1` / `.sh`. Set the folders and
+options in the settings block at the top of a script, then run it. Each script starts a
+one-off container of the `cli` service (`docker compose run --rm cli`) that mounts your
+folders for that run only. The `cli` service has the same image, `.env` and data volumes as
+`web`, but none of its fixed host mounts, and its profile keeps `docker compose up` from
+starting it.
+A host folder appears inside it under `/mnt/host`, so `M:\data\CT` becomes `/mnt/host/M/data/CT`
+and `/Volumes/data/CT` becomes `/mnt/host/Volumes/data/CT`. Set `$ShowCommandOnly` /
+`SHOW_COMMAND_ONLY` to print the Docker command without running it.
+
 ### Commands run automatically
 
 These commands run on startup, so you rarely need to run them by hand:
@@ -95,6 +106,12 @@ Runs the `default_body_composition` pipeline on a folder of L3 `.dcm` files, in 
 docker compose -f docker-compose-dev.yml exec web python manage.py batch_l3 /batch_l3 --username <user>
 ```
 
+Or use `run-batchl3.ps1` / `run-batchl3.sh`. The pipeline runs in the worker containers, so
+start the stack first; the script stops if `redis`, `pipeline-worker` or `task-worker` is not
+running. The dataset names come from the input folder's path inside the container, so a run
+started with the script (under `/mnt/host/...`) does not resume a run started with the
+command above (under `/batch_l3`), and the other way round.
+
 ### `batch_slice_select`
 
 Runs L3 slice selection on a list of CT folders. Each folder must contain exactly one CT
@@ -122,7 +139,15 @@ docker compose -f docker-compose-dev.yml exec web python manage.py batch_slice_s
 docker compose -f docker-compose-dev.yml exec web python manage.py batch_slice_select /scan_input/scan_folders.txt --output-dir /scan_output
 ```
 
-The scripts `run-sliceselect.ps1` and `run-sliceselect.sh` run the second command for you.
+Or use `run-sliceselect.ps1` / `run-sliceselect.sh`, with `$DryRun` / `DRY_RUN` for the
+check. With the scripts, the folder list holds normal host paths (absolute, or relative to
+the list file), and every scan folder must be inside the input folder. The script writes a
+copy of the list with container paths and passes that to the command. It does not need the
+running stack.
+
+The JSON records are named after each scan folder's path inside the container. So the script
+does not recognize scans completed with the command above (under `/scan_input`) as done, and
+processes them again.
 
 ### Built-in commands
 

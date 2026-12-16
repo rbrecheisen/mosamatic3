@@ -191,6 +191,18 @@ services:
       web:
         condition: service_healthy
 
+  # One-off container for the run-batchl3 and run-sliceselect scripts, which add their own
+  # folder mounts per run. Its profile keeps "docker compose up" from starting it.
+  cli:
+    image: brecheisen/mosamatic3:latest
+    profiles: ["cli"]
+    env_file:
+      .env
+    volumes:
+      - server_data:/data
+      - staticfiles:/staticfiles
+      - ./data/logs:/compose-logs:ro
+
 volumes:
   server_data:
   staticfiles:
