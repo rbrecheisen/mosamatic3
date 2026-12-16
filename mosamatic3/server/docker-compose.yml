@@ -93,6 +93,8 @@ services:
       - server_data:/data
       - staticfiles:/staticfiles
       - ./data/logs:/compose-logs:ro
+      # TotalSegmentator model weights, shared with the cli service and kept across restarts.
+      - totalseg_weights:/root/.totalsegmentator
     command: ["/app/docker/entrypoint-worker.sh"]
     depends_on:
       - redis
@@ -133,6 +135,8 @@ services:
       - server_data:/data
       - staticfiles:/staticfiles
       - ./data/logs:/compose-logs:ro
+      # TotalSegmentator model weights, shared with the cli service and kept across restarts.
+      - totalseg_weights:/root/.totalsegmentator
     command: ["/app/docker/entrypoint-worker.sh"]
     depends_on:
       - redis
