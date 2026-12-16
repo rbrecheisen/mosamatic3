@@ -50,7 +50,20 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         ct_img = load_ct(args.input, Path(tmp))
         start = time.time()
-        result = get_ct_contrast_phase(ct_img, device=device)
+        output = get_ct_contrast_phase(ct_img, device=device)
+        if isinstance(output, dict):
+            # TotalSegmentator before 2.14 returns the result directly.
+            result = output
+        else:
+            # TotalSegmentator 2.14 and later yield progress updates; the last one holds
+            # the result. Consume them here, while the temporary NIfTI file still exists.
+            result = None
+            for update in output:
+                print(f'  {update.get("status", "")}')
+                if update.get('progress') == 100:
+                    result = update.get('result')
+            if result is None:
+                raise SystemExit('The phase classifier returned no result')
         elapsed = time.time() - start
 
     # Values may be numpy types, so convert them to plain Python for printing/JSON
