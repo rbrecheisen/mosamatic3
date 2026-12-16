@@ -189,8 +189,11 @@ services:
       - server_data:/data
       - staticfiles:/staticfiles
       - ./data/logs:/compose-logs:ro
+      # TotalSegmentator model weights, kept between runs so they are downloaded only once.
+      - totalseg_weights:/root/.totalsegmentator
 
 volumes:
   server_data:
   staticfiles:
   redis_data:
+  totalseg_weights:

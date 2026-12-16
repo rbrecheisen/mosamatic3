@@ -36,6 +36,10 @@ DRY_RUN=false
 # true: process scans again even if they already have completed outputs.
 OVERWRITE=false
 
+# true: also detect the contrast phase of each scan (native, arterial or portal venous).
+# This runs even when slice selection fails, and adds a TotalSegmentator run per scan.
+DETECT_CONTRAST_PHASE=true
+
 # docker-compose-dev.yml uses the locally built image; docker-compose.yml uses the
 # image from Docker Hub.
 COMPOSE_FILE="docker-compose-dev.yml"
@@ -134,6 +138,7 @@ if [[ -n "$TEMP_FULL" ]]; then
 fi
 [[ "$DRY_RUN" == true ]] && COMMAND_ARGS+=(--dry-run)
 [[ "$OVERWRITE" == true ]] && COMMAND_ARGS+=(--overwrite)
+[[ "$DETECT_CONTRAST_PHASE" == true ]] || COMMAND_ARGS+=(--skip-contrast-phase)
 DOCKER_ARGS+=(cli "${COMMAND_ARGS[@]}")
 
 echo "Input folder : $INPUT_FULL -> $INPUT_CONTAINER"

@@ -55,8 +55,14 @@ class SliceSelectTaskParameters(BaseModel):
     description='Fixed width in pixels for sagittal thumbnails in the overview PNG. Height is scaled to preserve aspect ratio.'
   )
   patient_id_path_part_index: int = Field(
-    default=1, 
+    default=1,
     title='Patient ID part index (advanced, default=1)'
+  )
+  detect_contrast_phase: bool = Field(
+    default=True,
+    title='Detect contrast phase',
+    description='Also predict the contrast phase of each scan with TotalSegmentator, also when slice '
+                'selection fails. Results go to contrast_phases.csv. Adds a TotalSegmentator run per scan.'
   )
 
 

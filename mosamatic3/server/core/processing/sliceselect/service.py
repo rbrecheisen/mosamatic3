@@ -1,8 +1,10 @@
+import csv
 import json
 import logging
 import hashlib
 import tempfile
 import time
+from io import StringIO
 from pathlib import Path
 from typing import Any
 from celery.exceptions import Ignore
@@ -20,6 +22,7 @@ from ...models import Dataset
 from ...tasking.runtime import TaskRuntime
 from ...tasking.schemas import SliceSelectTaskParameters
 
+from .. import contrastphase
 from . import engine
 from .engine import CandidateScan, read_dicom_header
 
@@ -58,6 +61,7 @@ def sagittal_thumbnail_overview_png_bytes(
     )
 
 MANIFEST_RELATIVE_PATH = 'slice_select_manifest.json'
+CONTRAST_PHASES_RELATIVE_PATH = 'contrast_phases.csv'
 
 
 fast_mode = True
@@ -111,12 +115,15 @@ def empty_manifest(*, params: SliceSelectTaskParameters, parameter_hash: str, in
         'thumbnail_width': params.thumbnail_width,
         'thumbnail_overview': thumbnail_overview_relative_path,
         'fast_mode': fast_mode,
+        'detect_contrast_phase': params.detect_contrast_phase,
         'parameter_hash': parameter_hash,
         'status': 'in_progress',
         'candidate_scans': 0,
         'completed_count': 0,
         'failed_count': 0,
         'skipped_count': 0,
+        'contrast_phase_completed_count': 0,
+        'contrast_phase_failed_count': 0,
         'scans': {},
     }
 
@@ -153,6 +160,25 @@ def update_manifest_counts(manifest: dict[str, Any]) -> None:
     manifest['completed_count'] = completed
     manifest['failed_count'] = failed
     manifest['skipped_count'] = skipped
+    phases = [item.get('contrast_phase_status') for item in manifest.get('scans', {}).values()]
+    manifest['contrast_phase_completed_count'] = phases.count('completed')
+    manifest['contrast_phase_failed_count'] = phases.count('failed')
+
+
+def save_contrast_phase_report(output_dataset: Dataset, manifest: dict[str, Any]) -> None:
+    """Write contrast_phases.csv: one row per scan, with the same phase columns as the batch report."""
+    stream = StringIO(newline='')
+    fields = ['series_instance_uid', 'relative_path', 'description', 'status'] + contrastphase.REPORT_COLUMNS
+    writer = csv.DictWriter(stream, fieldnames=fields)
+    writer.writeheader()
+    for entry in manifest.get('scans', {}).values():
+        row = {key: entry.get(key, '') for key in fields}
+        row.update(contrastphase.report_values(entry))
+        writer.writerow(row)
+    append_output_files_to_dataset(output_dataset, [OutputDatasetFile(
+        relative_path=CONTRAST_PHASES_RELATIVE_PATH,
+        content=('﻿' + stream.getvalue()).encode('utf-8'),
+    )])
 
 
 def output_files_exist(output_dataset: Dataset, relative_paths: list[str]) -> bool:
@@ -181,6 +207,38 @@ def scan_already_completed(output_dataset: Dataset, manifest: dict[str, Any], sc
         return False
 
     return output_files_exist(output_dataset, output_files)
+
+
+def select_slice(
+    output_dataset: Dataset, manifest: dict[str, Any], scan: CandidateScan,
+    params: SliceSelectTaskParameters, temp_root: Path,
+) -> None:
+    """Run slice selection on one scan and store its outcome in the manifest. Never raises."""
+    try:
+        files, scan_result = process_scan(scan, params, temp_root)
+
+        scan_result['output_files'] = [file.relative_path for file in files]
+
+        append_output_files_to_dataset(output_dataset, files)
+
+        manifest.setdefault('scans', {})[scan.series_instance_uid] = scan_result
+
+    except Exception as exc:
+        logger.exception(
+            'Slice selection failed for scan %s (series %s): %s',
+            scan.relative_path, scan.series_instance_uid, exc,
+        )
+        manifest.setdefault('scans', {})[scan.series_instance_uid] = {
+            'series_instance_uid': scan.series_instance_uid,
+            'relative_path': scan.relative_path,
+            'description': scan.description,
+            'status': 'failed',
+            'errors': [str(exc)],
+            'output_files': [],
+        }
+
+    update_manifest_counts(manifest)
+    save_manifest(output_dataset, manifest)
 
 
 def get_or_create_slice_select_output_dataset(
@@ -285,7 +343,11 @@ def run_slice_select_task(parameters: dict, user_id: str, celery_task=None) -> d
                     message=f'Slice selection cancelled after {index} of {total} scans',
                 )
 
-                if scan_already_completed(output_dataset, manifest, scan):
+                previous = manifest.get('scans', {}).get(scan.series_instance_uid)
+                slice_done = scan_already_completed(output_dataset, manifest, scan)
+                phase_needed = params.detect_contrast_phase and not contrastphase.phase_completed(previous)
+
+                if slice_done and not phase_needed:
                     runtime.update_progress(
                         current=current,
                         total=total,
@@ -293,36 +355,35 @@ def run_slice_select_task(parameters: dict, user_id: str, celery_task=None) -> d
                     )
                     continue
 
-                runtime.update_progress(
-                    current=index,
-                    total=total,
-                    message=f'Processing scan {current} of {total}: {scan.relative_path}',
-                )
-
-                try:
-                    files, scan_result = process_scan(scan, params, temp_root)
-
-                    scan_result['output_files'] = [file.relative_path for file in files]
-
-                    append_output_files_to_dataset(output_dataset, files)
-
-                    manifest.setdefault('scans', {})[scan.series_instance_uid] = scan_result
-                    update_manifest_counts(manifest)
-                    save_manifest(output_dataset, manifest)
-
-                except Exception as exc:
-                    logger.exception(
-                        'Slice selection failed for scan %s (series %s): %s',
-                        scan.relative_path, scan.series_instance_uid, exc,
+                if not slice_done:
+                    runtime.update_progress(
+                        current=index,
+                        total=total,
+                        message=f'Processing scan {current} of {total}: {scan.relative_path}',
                     )
-                    manifest.setdefault('scans', {})[scan.series_instance_uid] = {
-                        'series_instance_uid': scan.series_instance_uid,
-                        'relative_path': scan.relative_path,
-                        'description': scan.description,
-                        'status': 'failed',
-                        'errors': [str(exc)],
-                        'output_files': [],
-                    }
+                    select_slice(output_dataset, manifest, scan, params, temp_root)
+
+                # The contrast phase is detected for every scan, also when slice selection
+                # failed (for example: L3 not in the scan, or a segmentation error).
+                if params.detect_contrast_phase:
+                    runtime.check_cancelled(
+                        current=index,
+                        total=total,
+                        message=f'Slice selection cancelled after {index} of {total} scans',
+                    )
+                    runtime.update_progress(
+                        current=index,
+                        total=total,
+                        message=f'Detecting contrast phase of scan {current} of {total}: {scan.relative_path}',
+                    )
+                    entry = manifest['scans'][scan.series_instance_uid]
+                    fields, _ = contrastphase.detect_phase_fields(scan.files, temp_root, previous=previous)
+                    entry.update(fields)
+                    if not contrastphase.phase_completed(entry):
+                        logger.warning(
+                            'Contrast phase detection failed for scan %s (series %s): %s',
+                            scan.relative_path, scan.series_instance_uid, entry['contrast_phase_error'],
+                        )
                     update_manifest_counts(manifest)
                     save_manifest(output_dataset, manifest)
 
@@ -335,9 +396,17 @@ def run_slice_select_task(parameters: dict, user_id: str, celery_task=None) -> d
                 )
 
         update_manifest_counts(manifest)
+        if params.detect_contrast_phase:
+            save_contrast_phase_report(output_dataset, manifest)
 
         completed_count = manifest.get('completed_count', 0)
         failed_count = manifest.get('failed_count', 0)
+        phase_summary = ''
+        if params.detect_contrast_phase:
+            phase_summary = (
+                f' Contrast phase: {manifest["contrast_phase_completed_count"]} detected, '
+                f'{manifest["contrast_phase_failed_count"]} failed (see {CONTRAST_PHASES_RELATIVE_PATH}).'
+            )
 
         if completed_count == 0:
             manifest['status'] = 'failed'
@@ -354,7 +423,7 @@ def run_slice_select_task(parameters: dict, user_id: str, celery_task=None) -> d
             details = f' First failure: {failures[0][0]}: {failures[0][1]}' if failures else ''
             message = (
                 f'Slice selection failed: no {params.vertebral_level} slice was selected '
-                f'from {total} candidate scan(s).{details}'
+                f'from {total} candidate scan(s).{details}{phase_summary}'
             )
 
             runtime.update_progress(
@@ -402,6 +471,9 @@ def run_slice_select_task(parameters: dict, user_id: str, celery_task=None) -> d
             if failures:
                 message += f'. First failure: {failures[0][0]}: {failures[0][1]}'
             message += '. See slice_select_manifest.json for all scan errors.'
+        else:
+            message += '.'
+        message += phase_summary
 
         runtime.update_progress(
             current=total,

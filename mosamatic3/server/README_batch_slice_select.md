@@ -65,6 +65,32 @@ and compatible compute environment must be available to the web container.
 - `batch_slice_select_report.csv`: current invocation's progress and outcomes;
   it is updated after each folder. Per-folder records persist across invocations.
 
+## Contrast phase
+
+Unless `--skip-contrast-phase` is given, each folder with a valid CT series also
+gets a contrast phase prediction from TotalSegmentator's phase classifier
+(`totalseg_get_phase`, code in `core/processing/contrastphase.py`). It runs after
+slice selection and independently of it, so it is also recorded when slice
+selection failed (L3 not in the scan, a segmentation error, and so on). Folders
+that fail the checks below (no or multiple CT series, etc.) get no phase.
+
+The classifier runs its own fast TotalSegmentator model (plus the head-and-neck
+model if the scan contains the brain) and predicts the time since injection from
+organ and vessel intensities. It needs the `xgboost` package. Each record gets
+`contrast_phase_status`, `contrast_phase` (phase, probability, pi_time,
+pi_time_min, pi_time_max, stddev) and `contrast_phase_error`; the report has the
+columns `contrast_phase`, `contrast_phase_probability`, `pi_time_seconds` and
+`contrast_phase_error`. A completed phase is reused on later runs while the
+source fingerprint is unchanged and `--overwrite` is not given. A failed phase
+detection counts toward the nonzero exit status and is retried on the next run.
+
+The web slice-selection task (`core/processing/sliceselect/service.py`) uses the
+same functions from `contrastphase.py` (`detect_phase_fields`, `report_values`,
+`REPORT_COLUMNS`), so both store the same per-scan fields and report the same
+columns. The web task writes them to `slice_select_manifest.json` and
+`contrast_phases.csv` in its output dataset; its `detect_contrast_phase`
+parameter (default on) is the counterpart of `--skip-contrast-phase`.
+
 The folder name is the name of the scan directory, which may be a generic name
 such as `CT`; the path hash prevents collisions. The report maps it to its source.
 It records the engine's vertebral midpoint as `selected_z_position_mm`; this is

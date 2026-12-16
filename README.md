@@ -122,7 +122,22 @@ series. For full details, see `mosamatic3/server/README_batch_slice_select.md`.
 - **Output per scan:** the selected slice as DICOM, axial and sagittal PNGs, and a JSON
   record.
 - **Report:** progress and outcomes for the whole run go to `batch_slice_select_report.csv`.
-- Scans that already finished are skipped unless their source files changed.
+- **Contrast phase:** for every folder with a readable CT series, the command also predicts
+  the contrast phase (`native`, `arterial_early`, `arterial_late` or `portal_venous`) with
+  TotalSegmentator's phase classifier. This runs even when slice selection fails, for
+  example when L3 is not in the scan. The phase, its probability and the estimated seconds
+  after injection go to the JSON record and to the report columns `contrast_phase`,
+  `contrast_phase_probability` and `pi_time_seconds`. If detection fails, the error goes to
+  `contrast_phase_error`.
+- Scans that already finished are skipped unless their source files changed. A detected
+  phase is also kept; a failed phase detection is retried on the next run without rerunning
+  the slice selection.
+- The web UI's slice-selection task detects the contrast phase in the same way and with the
+  same code (`core/processing/contrastphase.py`), unless you untick **Detect contrast
+  phase**. Its output dataset gets `contrast_phases.csv` with the same phase columns, and the
+  phase is also stored per scan in `slice_select_manifest.json`. When the task is cancelled
+  and resumed, scans whose slice was already selected only get their missing phase detected.
+  This also applies to the slice-selection step of the PACS import pipeline.
 
 | Argument | Meaning |
 |---|---|
@@ -130,7 +145,8 @@ series. For full details, see `mosamatic3/server/README_batch_slice_select.md`.
 | `--output-dir` | Required. Folder where outputs are written. |
 | `--temp-dir` | Optional folder for temporary files |
 | `--dry-run` | Only check the folders; do not run inference or write outputs |
-| `--overwrite` | Re-run scans that already finished |
+| `--overwrite` | Re-run scans that already finished, including the contrast phase |
+| `--skip-contrast-phase` | Do not detect the contrast phase |
 
 Check the folders first, then run:
 
@@ -143,7 +159,9 @@ Or use `run-sliceselect.ps1` / `run-sliceselect.sh`, with `$DryRun` / `DRY_RUN` 
 check. With the scripts, the folder list holds normal host paths (absolute, or relative to
 the list file), and every scan folder must be inside the input folder. The script writes a
 copy of the list with container paths and passes that to the command. It does not need the
-running stack.
+running stack. Set `$DetectContrastPhase` / `DETECT_CONTRAST_PHASE` to false to skip the
+contrast phase. The `cli` service keeps TotalSegmentator's model weights in the
+`totalseg_weights` volume, so they are downloaded only once.
 
 The JSON records are named after each scan folder's path inside the container. So the script
 does not recognize scans completed with the command above (under `/scan_input`) as done, and

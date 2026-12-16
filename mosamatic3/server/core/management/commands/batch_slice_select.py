@@ -9,6 +9,7 @@ from pathlib import Path
 from django.core.management.base import BaseCommand, CommandError
 from PIL import Image
 
+from core.processing import contrastphase
 from core.processing.sliceselect import engine
 
 
@@ -120,7 +121,7 @@ def outputs_valid(record, output):
 def report(output, entries):
     fields = ['source_folder', 'status', 'series_uid', 'slice_count', 'selected_source_file',
               'selected_sop_instance_uid', 'selected_z_position_mm', 'dicom', 'axial', 'sagittal',
-              'warnings', 'error']
+              'warnings', 'error'] + contrastphase.REPORT_COLUMNS
     from io import StringIO
     stream = StringIO(newline='')
     writer = csv.DictWriter(stream, fieldnames=fields)
@@ -130,6 +131,7 @@ def report(output, entries):
         row = {k: entry.get(k, '') for k in fields}
         row.update({k: paths.get(k, '') for k in ('dicom', 'axial', 'sagittal')})
         row['warnings'] = '; '.join(entry.get('warnings', []))
+        row.update(contrastphase.report_values(entry))
         writer.writerow(row)
     atomic_bytes(output / 'batch_slice_select_report.csv', ('\ufeff' + stream.getvalue()).encode('utf-8'))
 
@@ -143,8 +145,11 @@ class Command(BaseCommand):
         parser.add_argument('--temp-dir', help='Writable directory for temporary DICOMs and segmentation masks')
         parser.add_argument('--dry-run', action='store_true', help='Inspect folders only; do not run inference or write outputs')
         parser.add_argument('--overwrite', action='store_true', help='Rerun completed scans')
+        parser.add_argument('--skip-contrast-phase', action='store_true',
+                            help='Do not detect the contrast phase of each scan')
 
     def handle(self, *args, **opts):
+        detect_phase = not opts.get('skip_contrast_phase', False)
         list_path = Path(opts['folder_list']).expanduser().resolve()
         output = Path(opts['output_dir']).expanduser().resolve()
         try:
@@ -157,6 +162,7 @@ class Command(BaseCommand):
         if not opts['dry_run']:
             output.mkdir(parents=True, exist_ok=True)
         records, failed, done, skipped = [], 0, 0, 0
+        phase_done, phase_failed = 0, 0
         with tempfile.TemporaryDirectory(prefix='mosamatic_batch_slice_', dir=temp_dir) as tmp:
             for number, (line, folder) in enumerate(folders, 1):
                 self.stdout.write(f'[{number}/{len(folders)}] {folder}')
@@ -164,6 +170,8 @@ class Command(BaseCommand):
                 base = engine.clean_filename_part(folder.name, 'scan')[:80] + '_' + identity
                 rec_path = output / 'records' / f'{base}.json'
                 record = {'source_folder': str(folder), 'line': line, 'status': 'failed', 'error': ''}
+                scan = fingerprint = None
+                old = {}
                 try:
                     if folder == output or output in folder.parents:
                         raise ValueError('Scan folder is inside the output directory')
@@ -174,7 +182,10 @@ class Command(BaseCommand):
                         record['status'] = 'ready'
                         self.stdout.write(f'  READY: {len(scan.files)} slices; series {scan.series_instance_uid}')
                     else:
-                        old = json.loads(rec_path.read_text(encoding='utf-8')) if rec_path.is_file() else {}
+                        try:
+                            old = json.loads(rec_path.read_text(encoding='utf-8')) if rec_path.is_file() else {}
+                        except (OSError, ValueError):
+                            old = {}
                         if old.get('source_fingerprint') == fingerprint and not opts['overwrite'] and outputs_valid(old, output):
                             record = old
                             skipped += 1
@@ -208,10 +219,37 @@ class Command(BaseCommand):
                     record.update(status='failed', error=f'{type(exc).__name__}: {exc}')
                     failed += 1
                     self.stderr.write(f'  FAILED: {record["error"]}')
+                if not opts['dry_run']:
+                    # Save the slice-selection outcome before the (slow) phase detection starts.
+                    atomic_json(rec_path, record)
+                # The contrast phase is detected for every readable CT series, also when slice
+                # selection failed (for example: L3 not in the scan, or a segmentation error).
+                if detect_phase and scan is not None and not opts['dry_run']:
+                    # A phase from an earlier run is reused if the source files are unchanged.
+                    same_source = old.get('source_fingerprint') == fingerprint
+                    fields, reused = contrastphase.detect_phase_fields(
+                        scan.files, Path(tmp), previous=old if same_source and not opts['overwrite'] else None)
+                    record.update(fields)
+                    if contrastphase.phase_completed(record):
+                        phase_done += not reused
+                        self.stdout.write(f'  CONTRAST PHASE: {contrastphase.describe(record)}'
+                                          + (' (from earlier run)' if reused else ''))
+                    else:
+                        phase_failed += 1
+                        self.stderr.write(f'  CONTRAST PHASE {contrastphase.describe(record)}')
                 records.append(record)
                 if not opts['dry_run']:
                     atomic_json(rec_path, record)
                     report(output, records)
-        self.stdout.write(f'Finished: {done} completed, {skipped} skipped, {failed} failed' + (' (dry run)' if opts['dry_run'] else ''))
-        if failed:
-            raise CommandError(f'{failed} folder(s) failed. Review the output above' + ('.' if opts['dry_run'] else ' and batch_slice_select_report.csv.'))
+        summary = f'Finished: {done} completed, {skipped} skipped, {failed} failed'
+        if detect_phase and not opts['dry_run']:
+            summary += f'; contrast phase: {phase_done} detected, {phase_failed} failed'
+        self.stdout.write(summary + (' (dry run)' if opts['dry_run'] else ''))
+        if failed or phase_failed:
+            problems = []
+            if failed:
+                problems.append(f'{failed} folder(s) failed')
+            if phase_failed:
+                problems.append(f'contrast phase detection failed for {phase_failed} scan(s)')
+            raise CommandError('; '.join(problems).capitalize() + '. Review the output above'
+                               + ('.' if opts['dry_run'] else ' and batch_slice_select_report.csv.'))
